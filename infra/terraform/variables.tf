@@ -17,4 +17,5 @@ variable "db_password" {
 variable "ecr_account_id" {
   description = "AWS account ID for ECR image URI"
   type        = string
+  default     = "197476564977"
 }

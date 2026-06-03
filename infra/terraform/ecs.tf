@@ -34,12 +34,12 @@ resource "aws_ecs_cluster" "main" {
 }
 
 resource "aws_cloudwatch_log_group" "ecs_logs" {
-  name              = "/ecs/getorders-api"
+  name              = "/ecs/getorders"
   retention_in_days = 7
 }
 
 resource "aws_ecs_task_definition" "app" {
-  family                   = "getorders-api"
+  family                   = "getorders"
   network_mode             = "awsvpc"
   requires_compatibilities = ["FARGATE"]
   cpu                      = "256"
@@ -49,7 +49,7 @@ resource "aws_ecs_task_definition" "app" {
 
   container_definitions = jsonencode([{
     name  = "getorders-container"
-    image = "${var.ecr_account_id}.dkr.ecr.${var.aws_region}.amazonaws.com/getorders-api:latest"
+    image = "${var.ecr_account_id}.dkr.ecr.${var.aws_region}.amazonaws.com/getorders:latest"
 
     portMappings = [{
       containerPort = 8080
@@ -70,7 +70,7 @@ resource "aws_ecs_task_definition" "app" {
     logConfiguration = {
       logDriver = "awslogs"
       options = {
-        "awslogs-group"         = "/ecs/getorders-api"
+        "awslogs-group"         = "/ecs/getorders"
         "awslogs-region"        = var.aws_region
         "awslogs-stream-prefix" = "ecs"
       }
