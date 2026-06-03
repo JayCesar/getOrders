@@ -9,6 +9,7 @@ import jaycesar.dev.core.ports.CustomerRepository
 import jaycesar.dev.core.ports.ReportRepository
 import jaycesar.dev.core.ports.ReportService
 import org.springframework.stereotype.Service
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
 
@@ -50,5 +51,9 @@ class ReportServiceImpl(
     override fun getReasons(id: Long): Any? = getReport(id).topFailureReasons
 
     private fun parseDateTime(s: String): LocalDateTime =
-        try { OffsetDateTime.parse(s).toLocalDateTime() } catch (_: Exception) { LocalDateTime.parse(s) }
+        try { OffsetDateTime.parse(s).toLocalDateTime() }
+        catch (_: Exception) {
+            try { LocalDate.parse(s).atStartOfDay() }
+            catch (_: Exception) { LocalDateTime.parse(s) }
+        }
 }

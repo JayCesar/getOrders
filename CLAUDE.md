@@ -2,182 +2,67 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+`getOrders` is the **read API** of the `cb4` system (see the parent `cb4/CLAUDE.md` for the cross-service picture). It is a Kotlin / Spring Boot 3.2 service on JVM 21 that serves `delivery_reports` and `affected_customers` data from the shared RDS MySQL `db_cb4cards`. The Lambda is the only writer of those tables; this service only reads them — except for flipping `whatsapp_sent` on a customer.
+
 ## Commands
 
 ```bash
 # Build (skips tests)
 ./gradlew build -x test
 
-# Run all tests
+# Run all tests / a single test class
 ./gradlew test
-
-# Run a single test class
 ./gradlew test --tests "jaycesar.dev.SomeTest"
 
-# Run locally (requires DB_PASSWORD env var)
+# Run locally — uses application-local.yml (points at the real RDS host, applies schema.sql)
 DB_PASSWORD=yourpassword ./gradlew bootRun --args='--spring.profiles.active=local'
 
-# Build Docker image
+# Build the deployable image (multi-stage; gradle build runs inside the image)
 docker build -t getorders-api .
 ```
 
-## Architecture
+There are no tests in the repo yet; the test wiring exists but no test sources.
 
-This service follows **hexagonal (ports-and-adapters) architecture**:
+## Architecture — hexagonal (ports & adapters)
 
 ```
-core/domain/        — pure data classes, no framework dependencies
-core/ports/         — interfaces: CustomerService, ReportService, CustomerRepository, ReportRepository
-application/        — service implementations (CustomerServiceImpl, ReportServiceImpl)
-adapters/inbound/   — Spring REST controllers
-adapters/outbound/  — JPA entities + Spring Data repositories implementing core port interfaces
+core/domain/        pure Kotlin data classes, no framework imports
+core/ports/         interfaces: ReportService, CustomerService, ReportRepository, CustomerRepository
+application/        port impls: ReportServiceImpl, CustomerServiceImpl  (@Service)
+adapters/inbound/   Spring REST controllers (Report, Customer, Health)
+adapters/outbound/  *RepositoryImpl (@Component) implement the repo ports, delegating to
+                    SpringData*Repository (JPA) + *Entity classes
 ```
 
-The dependency rule flows inward: controllers depend on port interfaces, service impls depend on repository port interfaces, and JPA adapters implement those interfaces. Nothing in `core/` imports Spring or JPA.
+Dependency rule flows inward: controllers → service ports → repository ports → JPA adapters implement those ports. Nothing in `core/` imports Spring or JPA. When adding a feature, add the method to the port interface first, then the impl, then wire the controller — don't let controllers touch JPA repositories directly.
 
-## Database
+## Database & driver
 
-Connects to an **existing** MySQL RDS instance (`db_cb4cards` database) — no RDS resource is created by Terraform. Two tables: `delivery_reports` and `affected_customers`. Schema is in `src/main/resources/schema.sql` and applied automatically only when running with the `local` profile (`ddl-auto: none` in production).
+- Connects to an **existing** RDS MySQL — Terraform here does **not** create the instance. `ddl-auto: none` always; `schema.sql` is applied automatically **only** under the `local` profile.
+- Uses the **AWS MySQL JDBC driver** (`software.aws.rds.jdbc.mysql.Driver`), so the URL is `jdbc:mysql:aws://…` not `jdbc:mysql://…` — in `application.yml` and `application-local.yml` both.
+- `schema.sql` is the base `CREATE TABLE`s **plus appended `ALTER TABLE`s** (e.g. `affected_customers.carrier`, `delivery_attempted_at`, and `delivery_reports.delivery_date_from/to`). Read the whole file — the entities must match the post-ALTER columns, not just the creates.
+- The many JSON columns on `delivery_reports` (`criticalRegions`, `criticalCarriers`, `topFailureReasons`, `operationalPatterns`, `customerRisks`, `fraudIndicators`, `recommendations`, `suggestedActions`) are stored as raw strings on the entity and parsed to `Any?` via Jackson in `ReportRepositoryImpl.parseJson()`. Bad/blank JSON parses to `null`, never throws.
 
-Uses the **AWS MySQL JDBC driver** (`software.aws.rds.jdbc.mysql.Driver`) rather than the standard connector, even locally. The JDBC URL format is `jdbc:mysql:aws://` not `jdbc:mysql://`.
-
-Several columns in `delivery_reports` are stored as raw JSON strings in the entity (`criticalRegions`, `criticalCarriers`, etc.) and deserialized to `Any?` via Jackson in `ReportRepositoryImpl.parseJson()`. The domain model holds `Any?` for these fields.
-
-## API surface
-
-All endpoints are on port 8080. JSON uses `snake_case` (configured globally via `SNAKE_CASE` naming strategy).
+## API surface (port 8080, JSON `snake_case` globally)
 
 | Method | Path | Notes |
 |--------|------|-------|
-| GET | `/reports` | `limit`, `offset` params |
-| GET | `/reports/trend` | `limit` param |
-| GET | `/reports/{id}` | |
-| GET | `/reports/{id}/regions` | returns `criticalRegions` JSON |
-| GET | `/reports/{id}/carriers` | returns `criticalCarriers` JSON |
-| GET | `/reports/{id}/reasons` | returns `topFailureReasons` JSON |
-| GET | `/reports/{id}/customers` | `page`, `per_page`, `search`, `region`, `whatsapp_sent` |
-| PATCH | `/customers/{id}/whatsapp-sent` | marks WhatsApp notification as sent |
+| GET | `/health` | `{"status":"ok"}` — used by the ECS/ALB health check |
+| GET | `/reports` | `limit`, `offset`, or `from`+`to` (date-range mode) |
+| GET | `/reports/trend` | `limit`, or `from`+`to`; oldest-first for the line chart |
+| GET | `/reports/{id}` | full report incl. parsed JSON fields |
+| GET | `/reports/{id}/regions` | **computed**: counts `affected_customers` grouped by region, % of `totalDeliveries` |
+| GET | `/reports/{id}/carriers` | **computed**: same, grouped by carrier |
+| GET | `/reports/{id}/reasons` | returns the report's stored `topFailureReasons` JSON |
+| GET | `/reports/{id}/customers` | `page` (1-based), `per_page`, `search`, `region`, `whatsapp_sent` |
+| PATCH | `/customers/{id}/whatsapp-sent` | sets `whatsapp_sent=true` + `whatsapp_sent_at=now`, returns `{success, sent_at}` |
 
-`CustomerController` uses JPA `Specification` for dynamic filtering on the customers list.
+Gotchas worth knowing:
+- **`regions`/`carriers` are derived, not stored** — they come from grouping `affected_customers`, not from the `criticalRegions`/`criticalCarriers` JSON columns. When `totalDeliveries == 0` they return `[]`.
+- **Date filtering**: `from`/`to` take effect only when **both** are present; otherwise `limit`/`offset` paging is used. `parseDateTime` accepts ISO offset (`…Z`/`+00:00`), plain `LocalDateTime`, or bare `LocalDate` (→ start of day) — in that order. It filters on `delivery_date_from`, falling back to `created_at` for trend points.
+- `NoSuchElementException` from the service maps to HTTP 404 in the controllers.
+- CORS is wide open (`allowedOrigins("*")`) in `CorsConfig`.
 
-## Infrastructure
+## Infrastructure (`infra/terraform/`)
 
-Terraform in `infra/terraform/` deploys to **AWS ECS Fargate** behind **API Gateway v2** (HTTP API with VPC Link). Required variables at `terraform apply`:
-
-- `db_host` — hostname of the existing RDS instance
-- `db_password` — database password
-- `ecr_account_id` — AWS account ID for the ECR image URI
-
-The ECS task passes `DB_HOST` and `DB_PASSWORD` as environment variables to the container.
-
-## to check before implement (generated by claude on chat online)
-
-1. Entity — add the two new fields:
-   kotlin@Column(name = "delivery_date_from")
-   var deliveryDateFrom: LocalDateTime? = null
-
-@Column(name = "delivery_date_to")
-var deliveryDateTo: LocalDateTime? = null
-2. Repository — add the queries:
-   kotlin@Repository
-   interface DeliveryReportRepository : JpaRepository<DeliveryReport, Long> {
-****
-   // all reports — used in file mode
-   fun findAllByOrderByDeliveryDateFromDesc(): List<DeliveryReport>
-
-   // filtered by delivery date range — used in period mode
-   @Query("""
-   SELECT r FROM DeliveryReport r
-   WHERE r.deliveryDateFrom >= :from
-   AND r.deliveryDateFrom <= :to
-   ORDER BY r.deliveryDateFrom DESC
-   """)
-   fun findByDeliveryDateRange(
-   @Param("from") from: LocalDateTime,
-   @Param("to")   to:   LocalDateTime
-   ): List<DeliveryReport>
-
-   // trend — oldest first for the line chart
-   fun findAllByOrderByDeliveryDateFromAsc(): List<DeliveryReport>
-
-   @Query("""
-   SELECT r FROM DeliveryReport r
-   WHERE r.deliveryDateFrom >= :from
-   AND r.deliveryDateFrom <= :to
-   ORDER BY r.deliveryDateFrom ASC
-   """)
-   fun findByDeliveryDateRangeAsc(
-   @Param("from") from: LocalDateTime,
-   @Param("to")   to:   LocalDateTime
-   ): List<DeliveryReport>
-   }
-3. Service — parse the ISO string and call the right query:
-   kotlin@Service
-   class ReportService(
-   private val reportRepo: DeliveryReportRepository,
-   private val customerRepo: AffectedCustomerRepository
-   ) {
-   fun listReports(from: String?, to: String?): List<DeliveryReport> {
-   return if (from != null && to != null) {
-   reportRepo.findByDeliveryDateRange(
-   LocalDateTime.parse(from),   // "2026-05-01T00:00:00"
-   LocalDateTime.parse(to)      // "2026-05-21T23:59:59"
-   )
-   } else {
-   reportRepo.findAllByOrderByDeliveryDateFromDesc()
-   }
-   }
-
-   fun getTrend(from: String?, to: String?): List<Map<String, Any?>> {
-   val reports = if (from != null && to != null) {
-   reportRepo.findByDeliveryDateRangeAsc(
-   LocalDateTime.parse(from),
-   LocalDateTime.parse(to)
-   )
-   } else {
-   reportRepo.findAllByOrderByDeliveryDateFromAsc()
-   }
-   return reports.map { r -> mapOf(
-   "id"                   to r.id,
-   // use delivery date for the X axis — not upload date
-   "created_at"           to (r.deliveryDateFrom ?: r.createdAt),
-   "failure_rate_percent" to r.failureRatePercent,
-   "risk_level"           to r.riskLevel
-   )}
-   }
-   }
-4. Controller — receive from and to as optional params:
-   kotlin@RestController
-   @RequestMapping("/reports")
-   class ReportController(private val service: ReportService) {
-
-   @GetMapping
-   fun listReports(
-   @RequestParam(required = false) from: String?,
-   @RequestParam(required = false) to: String?
-   ) = service.listReports(from, to)
-
-   @GetMapping("/trend")
-   fun getTrend(
-   @RequestParam(required = false) from: String?,
-   @RequestParam(required = false) to: String?
-   ) = service.getTrend(from, to)
-   }
-   What the frontend sends and what Kotlin receives:
-# period mode — week preset clicked
-GET /reports?from=2026-05-14T00:00:00.000Z&to=2026-05-21T23:59:59.999Z
-
-# period mode — custom calendar range
-GET /reports?from=2025-07-01T00:00:00.000Z&to=2025-07-31T23:59:59.999Z
-
-# file mode — no params
-GET /reports
-One thing to watch: the frontend sends ISO strings with Z (UTC) at the end — e.g. 2026-05-14T00:00:00.000Z. LocalDateTime.parse() will throw on the Z. Fix it before parsing:
-kotlinfun parseDate(raw: String): LocalDateTime =
-LocalDateTime.parse(
-raw.replace("Z", "").substringBefore("."),  // strip Z and millis
-DateTimeFormatter.ISO_LOCAL_DATE_TIME
-)
-
-// then use it in service:
-reportRepo.findByDeliveryDateRange(parseDate(from!!), parseDate(to!!))
+Deploys to **ECS Fargate** behind **API Gateway v2** (HTTP API + VPC Link). The container gets `DB_HOST` and `DB_PASSWORD` as env vars. Variables (`db_host`, `db_password`, `ecr_account_id`) have defaults baked into `variables.tf`. `rds.tf` references the pre-existing DB — it does not provision RDS. Note `terraform.tfstate*` are present in this dir; treat them as local state, don't commit secrets through them.
